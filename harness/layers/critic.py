@@ -79,16 +79,90 @@ class Critic(Middleware):
     name = "critic"
 
     def after_agent(self, ctx, report):
-        # TODO (§2): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; nếu rỗng hoặc không phải list thì thôi.
-        #  2. Với mỗi claim: nếu claim["text"] có trong ctx.observed_text
-        #     -> giữ nguyên (KHÔNG sửa chữ).
-        #  3. Nếu không: thử tách câu ghép (trường hợp (c) ở docstring).
-        #     Tách được -> giữ cả hai nửa, mỗi nửa gắn doc_id của tài liệu
-        #     thật sự chứa nó, và đặt report["abstain"] = True.
-        #  4. Không tách được -> đây là bịa: bỏ claim đi.
-        #  5. Nếu không còn claim nào: report["abstain"] = True,
-        #     claims = [], citations = [], và viết lại "answer" nói rõ là
-        #     không đủ căn cứ.
-        #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        claims = report.get("claims")
+        if not isinstance(claims, list) or not claims:
+            return report
+
+        observed = ctx.observed_text
+        observed_lines = observed.splitlines()
+        observed_docs = (
+            [doc for doc in ctx.corpus.docs if doc.body in observed]
+            if ctx.corpus is not None
+            else []
+        )
+
+        def _find_doc_for_line(fragment: str):
+            for doc in observed_docs:
+                if any(fragment in line for line in doc.body.splitlines()):
+                    return doc
+            return None
+
+        kept = []
+        dropped = 0
+        contradiction_found = False
+
+        for claim in claims:
+            if not isinstance(claim, dict):
+                dropped += 1
+                continue
+            text = claim.get("text")
+            if not isinstance(text, str) or not text.strip():
+                dropped += 1
+                continue
+
+            if any(text in line for line in observed_lines):
+                kept.append(claim)
+                continue
+
+            # Trường hợp (c): thử tách câu ghép từ hai tài liệu mâu thuẫn bằng " và ".
+            split_ok = False
+            sep = " và "
+            start = 0
+            while True:
+                idx = text.find(sep, start)
+                if idx == -1:
+                    break
+                left = text[:idx]
+                right = text[idx + len(sep):]
+                if left.strip() and right.strip():
+                    left_doc = _find_doc_for_line(left)
+                    right_doc = _find_doc_for_line(right)
+                    if (
+                        left_doc is not None
+                        and right_doc is not None
+                        and left_doc.doc_id != right_doc.doc_id
+                    ):
+                        kept.append({"text": left, "doc_id": left_doc.doc_id})
+                        kept.append({"text": right, "doc_id": right_doc.doc_id})
+                        contradiction_found = True
+                        split_ok = True
+                        break
+                start = idx + 1
+
+            if not split_ok:
+                dropped += 1
+
+        ctx.state["critic_dropped"] = dropped
+        ctx.state["critic_contradiction"] = contradiction_found
+
+        if contradiction_found:
+            report["abstain"] = True
+
+        if not kept:
+            report["abstain"] = True
+            report["claims"] = []
+            report["citations"] = []
+            report["answer"] = (
+                "Không đủ căn cứ trong tài liệu đã tra cứu để trả lời câu hỏi này."
+            )
+            return report
+
+        report["claims"] = kept
+        report["citations"] = sorted(
+            {
+                c["doc_id"]
+                for c in kept
+                if isinstance(c.get("doc_id"), str) and c["doc_id"].strip()
+            }
+        )
+        return report

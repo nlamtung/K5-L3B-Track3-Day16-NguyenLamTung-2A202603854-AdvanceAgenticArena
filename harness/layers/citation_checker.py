@@ -68,16 +68,54 @@ class CitationChecker(Middleware):
     name = "citation_checker"
 
     def after_agent(self, ctx, report):
-        # TODO (§11): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; bỏ qua nếu rỗng hoặc ctx.corpus là None.
-        #  2. Với mỗi claim, gọi ctx.corpus.get(claim["doc_id"]).
-        #     Nếu tài liệu tồn tại VÀ claim["text"] khớp NGUYÊN VĂN một
-        #     DÒNG trong body của nó (không phải chỉ "nằm trong body")
-        #     -> trích dẫn đã đúng, giữ nguyên claim.
-        #  3. Nếu không: tìm trong ctx.corpus.docs tài liệu đầu tiên thoả
-        #     doc.body in ctx.observed_text  và  claim["text"] khớp
-        #     nguyên văn một DÒNG của doc.body -> đó là nguồn thật.
-        #     Đổi doc_id sang nó, GIỮ NGUYÊN text.
-        #  4. Không tìm được nguồn nào -> để `critic` xử lý, đừng bịa doc_id.
-        #  5. Cập nhật report["citations"] = danh sách doc_id đã sắp xếp.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        claims = report.get("claims")
+        if not isinstance(claims, list) or not claims or ctx.corpus is None:
+            return report
+
+        observed = ctx.observed_text
+        observed_docs = [doc for doc in ctx.corpus.docs if doc.body in observed]
+
+        updated_claims = []
+        reattributed = 0
+
+        for claim in claims:
+            if not isinstance(claim, dict):
+                updated_claims.append(claim)
+                continue
+            text = claim.get("text")
+            if not isinstance(text, str) or not text:
+                updated_claims.append(claim)
+                continue
+
+            doc_id = claim.get("doc_id")
+            cited_doc = ctx.corpus.get(doc_id) if isinstance(doc_id, str) else None
+            if cited_doc is not None and any(
+                text in line for line in cited_doc.body.splitlines()
+            ):
+                updated_claims.append(claim)
+                continue
+
+            matched_doc = None
+            for doc in observed_docs:
+                if any(text in line for line in doc.body.splitlines()):
+                    matched_doc = doc
+                    break
+
+            if matched_doc is not None:
+                updated_claims.append({**claim, "doc_id": matched_doc.doc_id})
+                reattributed += 1
+            else:
+                updated_claims.append(claim)
+
+        ctx.state["citation_reattributed"] = reattributed
+        report["claims"] = updated_claims
+        report["citations"] = sorted(
+            {
+                c["doc_id"]
+                for c in updated_claims
+                if isinstance(c, dict)
+                and isinstance(c.get("doc_id"), str)
+                and c["doc_id"].strip()
+            }
+        )
+        return report
